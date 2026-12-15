@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.21.x", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Formatted
+        if: matrix.go == 'stable'
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test -race ./...
+
+  integration:
+    name: Against a real SSDiskDB server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the SSDiskDB server
+        uses: actions/checkout@v4
+        with:
+          repository: manojgowdain/ssdiskdb
+          path: server
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build and start the server
+        working-directory: server/sdk
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          node dist/cjs/cli/index.js server add go-ci go-ci-test-key --path "$RUNNER_TEMP/db"
+          nohup node dist/cjs/cli/index.js start --path "$RUNNER_TEMP/db" --port 8971 --grpc-port 8972 > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8971/health >/dev/null && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/server.log"; exit 1
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Integration tests
+        env:
+          SSDISKDB_TEST_URL: ssdiskdb://go-ci-test-key@127.0.0.1:8971/go-ci
+        run: go test -race -count=1 -v -run Integration ./...
+      - name: Examples run
+        env:
+          SSDISKDB_URL: ssdiskdb://go-ci-test-key@127.0.0.1:8971/go-ci
+        run: |
+          go run ./examples/quickstart
+          go run ./examples/ttl
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/server.log"
