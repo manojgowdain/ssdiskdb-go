@@ -11,8 +11,9 @@ import (
 	"time"
 )
 
-// connectForTest connects to the server at SSDISKDB_TEST_URL and deletes
-// everything in that URL's namespace.
+// connectForTest connects to the server at SSDISKDB_TEST_URL, over the transport
+// in SSDISKDB_TEST_TRANSPORT if that is set, and deletes everything in that
+// URL's namespace.
 func connectForTest(t *testing.T) (context.Context, *Client) {
 	t.Helper()
 	url := os.Getenv("SSDISKDB_TEST_URL")
@@ -21,7 +22,7 @@ func connectForTest(t *testing.T) (context.Context, *Client) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
-	db, err := Connect(ctx, url)
+	db, err := Connect(ctx, url, WithTransport(Transport(os.Getenv("SSDISKDB_TEST_TRANSPORT"))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,8 +171,31 @@ func TestIntegrationConcurrentUse(t *testing.T) {
 
 func TestIntegrationAuthentication(t *testing.T) {
 	ctx, _ := connectForTest(t)
-	_, err := Connect(ctx, os.Getenv("SSDISKDB_TEST_URL"), WithAPIKey("wrong-key"))
+	transport := WithTransport(Transport(os.Getenv("SSDISKDB_TEST_TRANSPORT")))
+	_, err := Connect(ctx, os.Getenv("SSDISKDB_TEST_URL"), transport, WithAPIKey("wrong-key"))
 	if !errors.Is(err, ErrAuthentication) {
 		t.Errorf("got %v, want ErrAuthentication", err)
+	}
+}
+
+func TestIntegrationRateLimit(t *testing.T) {
+	ctx, db := connectForTest(t)
+	options := RateLimitOptions{Limit: 3, Period: 3 * time.Second}
+	var last RateLimitResult
+	for i := 0; i < 4; i++ {
+		result, err := db.RateLimit(ctx, "rl:go", options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Allowed != (i < 3) {
+			t.Fatalf("call %d: allowed %v", i+1, result.Allowed)
+		}
+		last = result
+	}
+	if last.RetryAfter <= 0 || last.RetryAfter > time.Second {
+		t.Errorf("RetryAfter %v, want (0, 1s]", last.RetryAfter)
+	}
+	if _, err := db.RateLimit(ctx, "rl:go", RateLimitOptions{Limit: 0, Period: time.Second}); err == nil {
+		t.Error("limit 0 was accepted")
 	}
 }
